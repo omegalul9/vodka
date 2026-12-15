@@ -3646,7 +3646,14 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // Recording fills in GPU addresses but preserves the presence of each
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
-    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
+    let inputs = host_inputs(
+        ready.rt_host,
+        job.top,
+        job.flags & !PERFORM_UPDATE,
+        job.count,
+        &geometries,
+        instances,
+    );
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -3969,6 +3976,37 @@ mod compaction_tests {
     }
 
     #[test]
+    fn nvidia_wine_keeps_host_build_and_refit_flags_identical() {
+        use super::{ALLOW_UPDATE, RtHost};
+        let host = RtHost {
+            wine: true,
+            nvidia: true,
+        };
+        for top in [false, true] {
+            for flag in [0, ALLOW_COMPACTION] {
+                let flags = ALLOW_UPDATE | flag;
+                let source = Some((top, true, flags, 123));
+                let requested = flags | PERFORM_UPDATE;
+                let update = resolved_build_flags(requested, source, top, 123, false);
+                let build = host_inputs(host, top, flags, 0, &[], 0).Flags.0 as u32;
+                let refit = host_inputs(host, top, update, 0, &[], 0).Flags.0 as u32;
+                assert_eq!(refit, build | PERFORM_UPDATE);
+                assert_eq!(build & ALLOW_COMPACTION, 0);
+                assert_ne!(build & ALLOW_UPDATE, 0);
+            }
+            for (wine, nvidia, flags) in [
+                (true, true, ALLOW_COMPACTION),
+                (false, true, ALLOW_UPDATE | ALLOW_COMPACTION),
+                (true, false, ALLOW_UPDATE | ALLOW_COMPACTION),
+            ] {
+                let other = RtHost { wine, nvidia };
+                let build = host_inputs(other, top, flags, 0, &[], 0).Flags.0 as u32;
+                assert_ne!(build & ALLOW_COMPACTION, 0);
+            }
+        }
+    }
+
+    #[test]
     fn amd_refits_keep_matching_compaction_flags_for_both_levels() {
         for top in [false, true] {
             let source = (top, true, 0x05 | ALLOW_COMPACTION, 123);
@@ -3976,8 +4014,12 @@ mod compaction_tests {
             let resolve = |amd| resolved_build_flags(flags, Some(source), top, 123, amd);
             assert_eq!(resolve(true), flags);
             assert_eq!(resolve(false), flags & !ALLOW_COMPACTION);
-            let sized = host_inputs(top, source.2, 0, &[], 0);
-            let refit = host_inputs(top, resolve(true), 0, &[], 0);
+            let amd = super::RtHost {
+                wine: true,
+                nvidia: false,
+            };
+            let sized = host_inputs(amd, top, source.2, 0, &[], 0);
+            let refit = host_inputs(amd, top, resolve(true), 0, &[], 0);
             assert_eq!(refit.Flags.0 as u32, sized.Flags.0 as u32 | PERFORM_UPDATE);
             // Only the AMD update queries a fresh size. A promoted build
             // can share its allocation in the same batch.
@@ -4049,12 +4091,22 @@ mod compaction_tests {
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
+    host: RtHost,
     top: bool,
     flags: u32,
     count: u32,
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    // Vulkan requires a refit to use the original build flags (VUID 03759).
+    // On NVIDIA/Wine we already keep updatable structures whole, answer size
+    // queries on the CPU and omit ALLOW_COMPACTION on refit. Omit it on the
+    // host prebuild and initial build too. Keep the title flags for its queries.
+    let flags = if host.keep_whole(flags & ALLOW_UPDATE != 0) {
+        flags & !ALLOW_COMPACTION
+    } else {
+        flags
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -4111,7 +4163,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let inputs = host_inputs(
+            ready.rt_host,
+            h.top,
+            h.flags,
+            h.count,
+            &geometries,
+            instances,
+        );
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -4646,7 +4705,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (Some(t.live.holds.clone()), Some(t.live.ranges.clone()))
             });
             let instance_descs = instances.map_or(0, |t| t.gpu);
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let inputs = host_inputs(
+                ready.rt_host,
+                job.top,
+                flags,
+                job.count,
+                &job.geometries,
+                instance_descs,
+            );
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
             let updatable = flags & ALLOW_UPDATE != 0;
